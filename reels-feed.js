@@ -11,6 +11,7 @@
 //         seed    – any number; varies where a new feed starts (variety per visit)
 //         src     – optional: stick to ONE source (action, comedy, tv, …)
 //         genres  – optional: comma list of TMDB genre ids for the "for you" source
+//         n       – optional: clips wanted this call (4–24). The app asks for a small first batch so it starts fast.
 // ============================================================
 'use strict';
 
@@ -23,7 +24,6 @@ module.exports = function mountReelsFeed(ctx) {
 
   const TV_GENRE_MAP = { 28: 10759, 12: 10759, 878: 10765, 14: 10765, 10752: 10768 };
   const MAX_PAGE = 60;      // pages per source before wrapping (clients de-duplicate)
-  const WANT = 12;          // clips per response
 
   // every titled source: the section sources from server.js + two extra ones
   const SOURCES = {};
@@ -77,11 +77,12 @@ module.exports = function mountReelsFeed(ctx) {
       const only = req.query.src && VALID_KEYS.has(String(req.query.src)) ? String(req.query.src) : null;
       const genres = String(req.query.genres || '').split(',').map(x => parseInt(x)).filter(Boolean).slice(0, 3);
       const seed = parseInt(req.query.seed) || Math.floor(Math.random() * 1e6);
+      const n = Math.max(4, Math.min(24, parseInt(req.query.n) || 24));
       const cur = (req.query.cursor && dec(req.query.cursor)) || startCursor(seed);
 
       const items = [], seen = new Set();
       let guard = 0;
-      while (items.length < WANT && guard++ < 8) {
+      while (items.length < n && guard++ < 8) {
         let key = only;
         if (!key) {
           key = MIX[cur.m % MIX.length]; cur.m = (cur.m + 1) % MIX.length;
@@ -95,9 +96,9 @@ module.exports = function mountReelsFeed(ctx) {
 
         let batch = [];
         try {
-          batch = await clipCached(`feed:${key}:${page}:${key === 'foryou' ? genres.join('-') : ''}`, async () => {
+          batch = await clipCached(`feed:${key}:${page}:${n}:${key === 'foryou' ? genres.join('-') : ''}`, async () => {
             const titles = await titlesFor(key, page, genres);
-            return buildClips((titles || []).slice(0, 20), { perTitle: 2, limit: 24 });
+            return buildClips((titles || []).slice(0, Math.min(20, n + 6)), { perTitle: 2, limit: n });
           }, 20 * 60 * 1000);
         } catch (err) {
           cur.pages[key] = 0;                                         // page out of range / TMDB hiccup → restart this source
