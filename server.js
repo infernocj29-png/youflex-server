@@ -2,9 +2,7 @@
 // YOUFLEX BACKEND v3.6 — Complete Edition
 // Changes vs v3.2:
 //  • FIX  /api/episodes/:tvId/:season now returns { data:{ episodes, ... } }
-//         (the frontend reads `data`, so episodes always showed as "not found")
 //  • FIX  /api/embed/* now return { embedUrl, allSources:[{label,name,url}] }
-//         (frontend expects label/embedUrl/allSources; dead hosts removed)
 //  • NEW  /api/logo/:type/:id          – stylised title-logo artwork (TMDB)
 //  • NEW  /api/youtube/video/:id       – views / likes / channel for trailers
 //  • FIX  trailer route also returns `name`
@@ -86,17 +84,16 @@ function rateLimit({ windowMs, max, message }) {
 }
 
 // ── CORS: Netlify site + this server + local dev ─────────────
-// Extra origins (custom domain etc.) → env EXTRA_ORIGINS="https://a.com,https://b.com"
 const EXTRA_ORIGINS = (process.env.EXTRA_ORIGINS || '').split(',').map(x => x.trim()).filter(Boolean);
 const FIXED_ORIGINS = new Set(['https://youflex.netlify.app', ...EXTRA_ORIGINS]);
 function isAllowedOrigin(origin) {
-    if (!origin) return true;                          // same-origin / curl / server-to-server
+    if (!origin) return true;
     if (FIXED_ORIGINS.has(origin)) return true;
     try {
         const { hostname } = new URL(origin);
-        if (hostname === 'localhost' || hostname === '127.0.0.1') return true;           // any local port
-        if (hostname === 'youflex.netlify.app' || /--youflex\.netlify\.app$/.test(hostname)) return true; // Netlify previews
-        if (hostname.endsWith('.up.railway.app') || hostname.endsWith('.onrender.com')) return true;      // this server's own host
+        if (hostname === 'localhost' || hostname === '127.0.0.1') return true;
+        if (hostname === 'youflex.netlify.app' || /--youflex\.netlify\.app$/.test(hostname)) return true;
+        if (hostname.endsWith('.up.railway.app') || hostname.endsWith('.onrender.com')) return true;
     } catch (_) {}
     return false;
 }
@@ -123,7 +120,6 @@ app.use('/api', (req, res, next) => {
 });
 
 // ── Frontend hosting: this server also serves index.html + assets ──
-// Never expose backend source / config through the static handler
 app.use((req, res, next) => {
     let p = req.path; try { p = decodeURIComponent(p); } catch (_) {}
     if (/(^|\/)(server\.js|package(-lock)?\.json|\.env[^/]*|\.gitignore|render\.yaml)$/i.test(p)
@@ -133,7 +129,6 @@ app.use((req, res, next) => {
     }
     next();
 });
-// Where the website files live. Auto-detected, or force it with the STATIC_DIR environment variable.
 const hasIndex = d => { try { return fs.existsSync(path.join(d, 'index.html')); } catch (_) { return false; } };
 function scanForIndex(dir, depth) {
     if (hasIndex(dir)) return dir;
@@ -204,10 +199,9 @@ async function tmdbFetch(endpoint, params = {}) {
 // ── Trailer helpers ───────────────────────────────────────────
 const TRAILER_EXCLUDED = ['behind the scenes', 'bts', 'clip', 'featurette', 'bloopers', 'deleted', 'making of', 'interview', 'reaction', 'review', 'recap', '#shorts', '| shorts'];
 const normTitle = t => String(t || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
-const trailerCache = new Map();           // key -> { ts, data }
+const trailerCache = new Map();
 const TRAILER_TTL  = 6 * 60 * 60 * 1000;
 
-// keyless check: is this video alive AND allowed to be embedded?  ok:true | false | null(unknown)
 async function checkEmbeddable(videoId) {
     try {
         const r = await axios.get('https://www.youtube.com/oembed', {
@@ -238,7 +232,6 @@ function rankTrailers(videos) {
         .sort((a, b) => trailerScore(b) - trailerScore(a) || String(b.published_at).localeCompare(String(a.published_at)));
 }
 
-// YouTube search fallback (title must match so we never play the wrong film)
 async function getYouTubeCandidates(title, year) {
     if (!YOUTUBE_API_KEY) return [];
     try {
@@ -248,7 +241,6 @@ async function getYouTubeCandidates(title, year) {
                 q: `${title} ${year || ''} official trailer`.trim(),
                 part: 'snippet', type: 'video', maxResults: 10,
                 videoEmbeddable: 'true', relevanceLanguage: 'en',
-                // NOTE: no videoDuration filter – 'medium' (4-20min) would exclude almost every trailer
             },
             timeout: 10000,
         });
@@ -265,7 +257,6 @@ async function getYouTubeCandidates(title, year) {
     }
 }
 
-// Find the trailer that belongs to THIS movie / show (/ season) and verify it can play
 async function resolveTrailer(type, id, season) {
     const cacheKey = `${type}-${id}-${season || ''}`;
     const hit = trailerCache.get(cacheKey);
@@ -290,9 +281,9 @@ async function resolveTrailer(type, id, season) {
     if (type === 'tv') {
         const seasons = (details.seasons || []).map(s => s.season_number).filter(n => n > 0);
         const wanted  = season && seasons.includes(Number(season)) ? Number(season) : null;
-        if (wanted) await addGroup(`/tv/${id}/season/${wanted}/videos`);   // trailer for the season being watched
-        await addGroup(`/tv/${id}/videos`);                                 // show-level trailer
-        if (!candidates.length) {                                           // fall back to any season trailer
+        if (wanted) await addGroup(`/tv/${id}/season/${wanted}/videos`);
+        await addGroup(`/tv/${id}/videos`);
+        if (!candidates.length) {
             for (const sn of [seasons[seasons.length - 1], seasons[0]].filter((v, i, a) => v != null && a.indexOf(v) === i)) {
                 await addGroup(`/tv/${id}/season/${sn}/videos`);
             }
@@ -301,7 +292,6 @@ async function resolveTrailer(type, id, season) {
         await addGroup(`/movie/${id}/videos`);
     }
 
-    // verify the best few candidates in parallel, keep TMDB's ranking order
     const checkList = async (list) => {
         const checks = await Promise.all(list.slice(0, 6).map(c => checkEmbeddable(c.key)));
         const idx = checks.findIndex(c => c.ok !== false);
@@ -384,7 +374,6 @@ app.get('/api/genres/:type', async (req, res) => {
 // ============================================================
 // TRENDING — returns results array directly
 // ============================================================
-// ── title-logo helper (24h cache) ─────────────────────────────
 const logoCache = new Map();
 async function getLogoPath(type, id) {
     const k = `${type}-${id}`;
@@ -408,7 +397,6 @@ app.get('/api/trending', async (req, res) => {
         const results = data.results || [];
         const titles = results.filter(r => r.media_type !== 'person');
         const typeOf = r => r.media_type || (type === 'tv' ? 'tv' : 'movie');
-        // top titles get their branding logo inline (max 1.5s wait); the rest are warmed in the background
         await Promise.race([
             Promise.all(titles.slice(0, 8).map(async r => { const p = await getLogoPath(typeOf(r), r.id); if (p) r.logo_path = p; })),
             new Promise(r => setTimeout(r, 1500)),
@@ -533,8 +521,7 @@ app.get('/api/tv/:id', async (req, res) => {
 });
 
 // ============================================================
-// TITLE LOGO  (stylised movie-name artwork)   — NEW
-// Returns { logo_path, logos:[...] }; best English logo first.
+// TITLE LOGO
 // ============================================================
 app.get('/api/logo/:type/:id', async (req, res) => {
     try {
@@ -560,7 +547,7 @@ app.get('/api/credits/:type/:id', async (req, res) => {
 });
 
 // ============================================================
-// EPISODES   — FIXED: episodes now live under `data`
+// EPISODES
 // ============================================================
 app.get('/api/episodes/:tvId/:season', async (req, res) => {
     try {
@@ -568,8 +555,8 @@ app.get('/api/episodes/:tvId/:season', async (req, res) => {
         const episodes = season.episodes || [];
         res.json({
             success: true,
-            data: { ...season, episodes },   // frontend reads data.episodes
-            episodes,                        // kept for any older client
+            data: { ...season, episodes },
+            episodes,
         });
     } catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
@@ -684,7 +671,6 @@ app.get('/api/youtube/search', async (req, res) => {
     } catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
 
-// NEW — stats for the trailer info bar (views / likes / channel)
 app.get('/api/youtube/video/:id', async (req, res) => {
     try {
         const { id } = req.params;
@@ -707,9 +693,7 @@ app.get('/api/youtube/video/:id', async (req, res) => {
 });
 
 // ============================================================
-// CLIPS — official clips / teasers / featurettes from TMDB Videos (YouTube),
-// every video verified as embeddable before it is ever returned.
-// No full-length stream URLs are used; nothing is fabricated.
+// CLIPS
 // ============================================================
 const CLIP_TYPES      = ['Clip', 'Bloopers', 'Featurette', 'Teaser'];
 const CLIP_TYPE_SCORE = { Clip: 100, Bloopers: 60, Featurette: 40, Teaser: 30 };
@@ -739,7 +723,6 @@ async function clipCached(key, fn, ttl = 10 * 60 * 1000) {
     return p;
 }
 
-// embeddable check (cached 24h)
 const embedOkCache = new Map();
 async function embeddableInfo(videoId) {
     const h = embedOkCache.get(videoId);
@@ -750,7 +733,6 @@ async function embeddableInfo(videoId) {
     return info;
 }
 
-// durations via YouTube Data API (optional). -1 = video missing/private → drop it
 const durCache = new Map();
 function isoToSeconds(iso) {
     const m = /^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/.exec(iso || '');
@@ -794,7 +776,6 @@ async function buildClips(titles, { perTitle = 2, limit = 24 } = {}) {
         }
         return picked;
     });
-    // interleave: first clip of every title, then second clips …
     const flat = []; const seen = new Set();
     for (let r = 0; r < perTitle; r++) for (const l of lists) { const x = l && l[r]; if (x && !seen.has(x.v.key)) { seen.add(x.v.key); flat.push(x); } }
     const pool = flat.slice(0, Math.ceil(limit * 1.5));
@@ -804,7 +785,7 @@ async function buildClips(titles, { perTitle = 2, limit = 24 } = {}) {
     const items = [];
     for (const { v, t, type } of ok) {
         const dur = durCache.get(v.key);
-        if (dur === -1 || dur > 900) continue;                       // missing/private, or too long to be a "clip"
+        if (dur === -1 || dur > 900) continue;
         items.push({
             id: v.key, videoId: v.key, name: v.name, kind: v.type,
             tmdbId: t.id, mediaType: type, title: t.title || t.name,
@@ -822,7 +803,6 @@ async function buildClips(titles, { perTitle = 2, limit = 24 } = {}) {
     return items;
 }
 
-// ── section sources ───────────────────────────────────────────
 const daysAgo = n => new Date(Date.now() - n * 864e5).toISOString().slice(0, 10);
 const tagType = (d, type) => (d.results || []).map(x => ({ ...x, media_type: type }));
 async function mixedTitles(page, movieEP, moviePrm, tvEP, tvPrm) {
@@ -874,7 +854,6 @@ app.get('/api/clips/featured', async (req, res) => {
     } catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
 
-// personalised row: /api/clips/discover?genres=28,35
 app.get('/api/clips/discover', async (req, res) => {
     try {
         const ids = String(req.query.genres || '').split(',').map(x => parseInt(x)).filter(Boolean).slice(0, 3);
@@ -903,7 +882,6 @@ app.get('/api/clips/title/:type/:id', async (req, res) => {
     } catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
 
-// "More like this": other clips from the same title + clips from similar titles
 app.get('/api/clips/similar/:type/:id', async (req, res) => {
     try {
         const { type, id } = req.params;
@@ -942,7 +920,6 @@ app.get('/api/clips/search', async (req, res) => {
     } catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
 
-// confirm a single clip can still be embedded (used right before playback / deep links)
 app.get('/api/clips/validate/:videoId', async (req, res) => {
     try {
         const { videoId } = req.params;
@@ -953,7 +930,8 @@ app.get('/api/clips/validate/:videoId', async (req, res) => {
 });
 
 // ============================================================
-// EMBED SOURCES   — SINGLE SOURCE: vidsrc.me only
+// EMBED SOURCES   — SINGLE SOURCE: vidsrc.me ONLY
+// TV routes now REQUIRE season + episode (fixes "TV won't play")
 // ============================================================
 const VIDSRC_ME = {
     name: 'vidsrc.me',
@@ -1155,10 +1133,7 @@ app.get('/api/download/:type/:tmdbId', async (req, res) => {
 app.delete('/api/download/cancel/:id', (req, res) => res.json({ success: true, message: 'Use browser stop button to cancel.' }));
 
 // ============================================================
-// ACCOUNTS + CLOUD SYNC  (wishlist / history / continue-watching)
-// File-based store (no external service). On Railway/Render attach a
-// persistent volume and set DATA_DIR to its mount path, otherwise the
-// file is wiped on each redeploy.
+// ACCOUNTS + CLOUD SYNC
 // ============================================================
 const DATA_DIR   = process.env.DATA_DIR || path.join(__dirname, 'data');
 const STORE_FILE = path.join(DATA_DIR, 'store.json');
@@ -1260,7 +1235,7 @@ app.put('/api/sync', requireAuth, (req, res) => {
     res.json({ success: true, data: { updatedAt } });
 });
 
-// ── Client-side error log (shows up in your host logs / Sentry) ──
+// ── Client-side error log ──
 let _clientErrCount = 0;
 app.post('/api/client-error', rateLimit({ windowMs: 60 * 1000, max: 20 }), (req, res) => {
     const b = req.body || {};
@@ -1270,14 +1245,14 @@ app.post('/api/client-error', rateLimit({ windowMs: 60 * 1000, max: 20 }), (req,
     res.json({ success: true });
 });
 
-// ── Reels feed (endless vertical clips) ──
+// ── Reels feed ──
 try { require('./reels-feed')({ app, tmdbFetch, buildClips, clipCached, mixedTitles, CLIP_SECTIONS, POP }); } catch (e) { console.warn('⚠️  Reels feed NOT loaded:', e.message); }
 
-// ── Strictly related titles (player sidebar) ──
+// ── Related titles ──
 try { require('./related-titles')({ app, tmdbFetch, clipCached }); } catch (e) { console.warn('⚠️  related-titles NOT loaded:', e.message); }
 
 // ============================================================
-// FALLBACKS  (unknown /api → JSON 404, other pages → index.html)
+// FALLBACKS
 // ============================================================
 app.use('/api', (req, res) => res.status(404).json({ success: false, error: 'Not found' }));
 app.use((req, res, next) => {
@@ -1303,7 +1278,7 @@ app.listen(PORT, () => {
     console.log(`📥 WebTorrent:  ${WebTorrent ? '✅' : '❌'}`);
     console.log(`🔧 yt-dlp:      ${YT_DLP_PATH ? '✅' : '❌'}`);
     console.log(`🗜️  gzip: ${compression ? '✅' : '—'}  🛡️ helmet: ${helmet ? '✅' : '—'}  💾 data dir: ${DATA_DIR}`);
-    console.log(`🎬 Embed sources: ${EMBED_SOURCES.map(s=>s.name).join(', ')}`);
+    console.log(`🎬 Embed source: ${VIDSRC_ME.name} (single source)`);
     console.log('');
     console.log(`🚀 YOUFLEX Backend v3.6 running on port ${PORT}`);
 });
