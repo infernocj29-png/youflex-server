@@ -13,6 +13,7 @@
 //  v3.4:
 //  • Serves index.html + assets itself AND works for the Netlify site (CORS incl. previews)
 //  • Trailers: season-aware, verified playable (oEmbed), correct-title YouTube fallback, cached
+//  EMBED: SINGLE SOURCE — vidsrc.me ONLY. TV requires season + episode.
 // ============================================================
 'use strict';
 
@@ -24,7 +25,6 @@ const os      = require('os');
 const fs      = require('fs');
 const { spawn, execSync } = require('child_process');
 const crypto = require('crypto');
-// Optional packages — server runs fine without them:  npm i compression helmet @sentry/node
 const opt = name => { try { return require(name); } catch (_) { return null; } };
 const compression = opt('compression');
 const helmet      = opt('helmet');
@@ -32,9 +32,8 @@ const Sentry      = opt('@sentry/node');
 
 const app  = express();
 const PORT = process.env.PORT || 10000;
-app.set('trust proxy', 1);   // real client IP behind Railway/Render (needed for rate limits)
+app.set('trust proxy', 1);
 
-// ⚠️ Set these in your host's Environment Variables (Railway / Render).
 const TMDB_API_KEY    = process.env.TMDB_API_KEY    || '';
 const YOUTUBE_API_KEY = process.env.YOUTUBE_API_KEY || '';
 const TMDB_BASE       = 'https://api.themoviedb.org/3';
@@ -61,11 +60,9 @@ if (!YOUTUBE_API_KEY) console.warn('⚠️  YOUTUBE_API_KEY is not set — YouTu
     }
 })();
 
-// ── Security headers + gzip (optional packages) ───────────────
 if (helmet) app.use(helmet({ contentSecurityPolicy: false, crossOriginEmbedderPolicy: false, crossOriginResourcePolicy: { policy: 'cross-origin' }, frameguard: false }));
 if (compression) app.use(compression());
 
-// ── tiny in-memory rate limiter (no dependency) ───────────────
 function rateLimit({ windowMs, max, message }) {
     const hits = new Map();
     setInterval(() => { const now = Date.now(); for (const [k, v] of hits) if (v.reset < now) hits.delete(k); }, windowMs).unref();
@@ -83,7 +80,6 @@ function rateLimit({ windowMs, max, message }) {
     };
 }
 
-// ── CORS: Netlify site + this server + local dev ─────────────
 const EXTRA_ORIGINS = (process.env.EXTRA_ORIGINS || '').split(',').map(x => x.trim()).filter(Boolean);
 const FIXED_ORIGINS = new Set(['https://youflex.netlify.app', ...EXTRA_ORIGINS]);
 function isAllowedOrigin(origin) {
@@ -107,7 +103,6 @@ app.use(cors({
 }));
 app.use(express.json({ limit: '1mb' }));
 
-// Rate limits + browser caching headers for the API
 app.use('/api', rateLimit({ windowMs: 60 * 1000, max: 300 }));
 app.use('/api/auth',     rateLimit({ windowMs: 15 * 60 * 1000, max: 20, message: 'Too many sign-in attempts. Try again later.' }));
 app.use('/api/download', rateLimit({ windowMs: 60 * 60 * 1000, max: 6,  message: 'Download limit reached. Try again later.' }));
@@ -119,7 +114,6 @@ app.use('/api', (req, res, next) => {
     next();
 });
 
-// ── Frontend hosting: this server also serves index.html + assets ──
 app.use((req, res, next) => {
     let p = req.path; try { p = decodeURIComponent(p); } catch (_) {}
     if (/(^|\/)(server\.js|package(-lock)?\.json|\.env[^/]*|\.gitignore|render\.yaml)$/i.test(p)
@@ -170,7 +164,7 @@ if (STATIC_ROOT) app.use(express.static(STATIC_ROOT, {
     setHeaders: (res, fp) => { if (fp.endsWith('.html') || fp.endsWith('manifest.json')) res.setHeader('Cache-Control', 'no-cache'); },
 }));
 
-// ── TMDB helper (with in-memory cache + in-flight de-duplication) ──
+// ── TMDB helper ──
 const tmdbCache = new Map();
 const tmdbInflight = new Map();
 const TMDB_CACHE_MAX = 800;
@@ -196,7 +190,7 @@ async function tmdbFetch(endpoint, params = {}) {
     return p;
 }
 
-// ── Trailer helpers ───────────────────────────────────────────
+// ── Trailer helpers ──
 const TRAILER_EXCLUDED = ['behind the scenes', 'bts', 'clip', 'featurette', 'bloopers', 'deleted', 'making of', 'interview', 'reaction', 'review', 'recap', '#shorts', '| shorts'];
 const normTitle = t => String(t || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 const trailerCache = new Map();
@@ -323,7 +317,7 @@ async function resolveTrailer(type, id, season) {
     return result;
 }
 
-// ── yt-dlp ────────────────────────────────────────────────────
+// ── yt-dlp ──
 function getYtDlpPath() {
     const candidates = [path.join(__dirname, 'bin/yt-dlp'), '/opt/render/project/src/bin/yt-dlp', '/usr/local/bin/yt-dlp', '/usr/bin/yt-dlp', 'yt-dlp'];
     for (const p of candidates) {
@@ -334,11 +328,9 @@ function getYtDlpPath() {
 let YT_DLP_PATH = null;
 try { YT_DLP_PATH = getYtDlpPath(); console.log(YT_DLP_PATH ? `✅ yt-dlp: ${YT_DLP_PATH}` : '⚠️  yt-dlp not found'); } catch (_) {}
 
-// ── ytdl-core ─────────────────────────────────────────────────
 let ytdl = null;
 try { ytdl = require('@distube/ytdl-core'); console.log('✅ ytdl-core loaded'); } catch (_) { console.warn('⚠️  ytdl-core not found'); }
 
-// ── WebTorrent ────────────────────────────────────────────────
 let WebTorrent = null, wtClient = null;
 try { WebTorrent = require('webtorrent'); console.log('✅ WebTorrent loaded'); } catch (_) { console.warn('⚠️  WebTorrent not found'); }
 function getWtClient() {
@@ -347,14 +339,10 @@ function getWtClient() {
 }
 function safeFilename(str) { return (str||'video').replace(/[^\w\s\-().]/g,'').replace(/\s+/g,'_').slice(0,80); }
 
-// ============================================================
 // HEALTH
-// ============================================================
 app.get('/api/health', (req, res) => res.json({ success: true, service: 'YOUFLEX API', version: '3.6', timestamp: new Date().toISOString() }));
 
-// ============================================================
 // GENRES
-// ============================================================
 app.get('/api/genres/all', async (req, res) => {
     try {
         const [movies, tv] = await Promise.all([tmdbFetch('/genre/movie/list'), tmdbFetch('/genre/tv/list')]);
@@ -363,7 +351,6 @@ app.get('/api/genres/all', async (req, res) => {
         res.json({ success: true, data: all });
     } catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
-
 app.get('/api/genres/:type', async (req, res) => {
     try {
         const data = await tmdbFetch(`/genre/${req.params.type}/list`);
@@ -371,9 +358,7 @@ app.get('/api/genres/:type', async (req, res) => {
     } catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
 
-// ============================================================
-// TRENDING — returns results array directly
-// ============================================================
+// TRENDING
 const logoCache = new Map();
 async function getLogoPath(type, id) {
     const k = `${type}-${id}`;
@@ -389,7 +374,6 @@ async function getLogoPath(type, id) {
         return path;
     } catch (_) { return undefined; }
 }
-
 app.get('/api/trending', async (req, res) => {
     try {
         const { type = 'all', page = 1 } = req.query;
@@ -405,7 +389,6 @@ app.get('/api/trending', async (req, res) => {
         res.json({ success: true, data: results });
     } catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
-
 app.get('/api/trending/:type', async (req, res) => {
     try {
         const data = await tmdbFetch(`/trending/${req.params.type}/week`, { page: req.query.page || 1 });
@@ -413,62 +396,35 @@ app.get('/api/trending/:type', async (req, res) => {
     } catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
 
-// ============================================================
 // CONTENT
-// ============================================================
 app.get('/api/content/trending', async (req, res) => {
-    try {
-        const data = await tmdbFetch('/trending/all/week', { page: req.query.page || 1 });
-        res.json({ success: true, data });
-    } catch (err) { res.status(500).json({ success: false, error: err.message }); }
+    try { const data = await tmdbFetch('/trending/all/week', { page: req.query.page || 1 }); res.json({ success: true, data }); }
+    catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
-
 app.get('/api/content/popular', async (req, res) => {
-    try {
-        const { type = 'movie', page = 1 } = req.query;
-        const data = await tmdbFetch(`/${type}/popular`, { page });
-        res.json({ success: true, data });
-    } catch (err) { res.status(500).json({ success: false, error: err.message }); }
+    try { const { type = 'movie', page = 1 } = req.query; const data = await tmdbFetch(`/${type}/popular`, { page }); res.json({ success: true, data }); }
+    catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
-
 app.get('/api/content/top-rated', async (req, res) => {
-    try {
-        const { type = 'movie', page = 1 } = req.query;
-        const data = await tmdbFetch(`/${type}/top_rated`, { page });
-        res.json({ success: true, data });
-    } catch (err) { res.status(500).json({ success: false, error: err.message }); }
+    try { const { type = 'movie', page = 1 } = req.query; const data = await tmdbFetch(`/${type}/top_rated`, { page }); res.json({ success: true, data }); }
+    catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
-
 app.get('/api/content/upcoming', async (req, res) => {
-    try {
-        const data = await tmdbFetch('/movie/upcoming', { page: req.query.page || 1 });
-        res.json({ success: true, data });
-    } catch (err) { res.status(500).json({ success: false, error: err.message }); }
+    try { const data = await tmdbFetch('/movie/upcoming', { page: req.query.page || 1 }); res.json({ success: true, data }); }
+    catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
-
 app.get('/api/content/anime', async (req, res) => {
     try {
-        const data = await tmdbFetch('/discover/tv', {
-            page: req.query.page || 1,
-            with_genres: 16,
-            with_keywords: '210024|287501',
-            sort_by: 'popularity.desc',
-            with_original_language: 'ja',
-        });
+        const data = await tmdbFetch('/discover/tv', { page: req.query.page || 1, with_genres: 16, with_keywords: '210024|287501', sort_by: 'popularity.desc', with_original_language: 'ja' });
         res.json({ success: true, data });
     } catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
-
 app.get('/api/content/animation', async (req, res) => {
-    try {
-        const data = await tmdbFetch('/discover/movie', { page: req.query.page || 1, with_genres: 16, sort_by: 'popularity.desc' });
-        res.json({ success: true, data });
-    } catch (err) { res.status(500).json({ success: false, error: err.message }); }
+    try { const data = await tmdbFetch('/discover/movie', { page: req.query.page || 1, with_genres: 16, sort_by: 'popularity.desc' }); res.json({ success: true, data }); }
+    catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
 
-// ============================================================
 // GENRE BROWSE
-// ============================================================
 app.get('/api/genre/:genreId', async (req, res) => {
     try {
         const { type = 'movie', page = 1, sort = 'popularity.desc' } = req.query;
@@ -477,9 +433,7 @@ app.get('/api/genre/:genreId', async (req, res) => {
     } catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
 
-// ============================================================
 // SEARCH
-// ============================================================
 app.get('/api/search', async (req, res) => {
     try {
         const searchQuery = req.query.query || req.query.q;
@@ -489,9 +443,7 @@ app.get('/api/search', async (req, res) => {
     } catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
 
-// ============================================================
 // DETAILS
-// ============================================================
 app.get('/api/details/:type/:id', async (req, res) => {
     try {
         const data = await tmdbFetch(`/${req.params.type}/${req.params.id}`, {
@@ -501,28 +453,16 @@ app.get('/api/details/:type/:id', async (req, res) => {
         res.json({ success: true, data });
     } catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
-
 app.get('/api/movie/:id', async (req, res) => {
-    try {
-        const data = await tmdbFetch(`/movie/${req.params.id}`, {
-            append_to_response: 'credits,videos,similar,recommendations,external_ids,watch/providers',
-        });
-        res.json({ success: true, data });
-    } catch (err) { res.status(500).json({ success: false, error: err.message }); }
+    try { const data = await tmdbFetch(`/movie/${req.params.id}`, { append_to_response: 'credits,videos,similar,recommendations,external_ids,watch/providers' }); res.json({ success: true, data }); }
+    catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
-
 app.get('/api/tv/:id', async (req, res) => {
-    try {
-        const data = await tmdbFetch(`/tv/${req.params.id}`, {
-            append_to_response: 'credits,videos,similar,recommendations,external_ids,watch/providers',
-        });
-        res.json({ success: true, data });
-    } catch (err) { res.status(500).json({ success: false, error: err.message }); }
+    try { const data = await tmdbFetch(`/tv/${req.params.id}`, { append_to_response: 'credits,videos,similar,recommendations,external_ids,watch/providers' }); res.json({ success: true, data }); }
+    catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
 
-// ============================================================
 // TITLE LOGO
-// ============================================================
 app.get('/api/logo/:type/:id', async (req, res) => {
     try {
         const { type, id } = req.params;
@@ -536,55 +476,34 @@ app.get('/api/logo/:type/:id', async (req, res) => {
     } catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
 
-// ============================================================
 // CREDITS
-// ============================================================
 app.get('/api/credits/:type/:id', async (req, res) => {
-    try {
-        const data = await tmdbFetch(`/${req.params.type}/${req.params.id}/credits`);
-        res.json({ success: true, data });
-    } catch (err) { res.status(500).json({ success: false, error: err.message }); }
+    try { const data = await tmdbFetch(`/${req.params.type}/${req.params.id}/credits`); res.json({ success: true, data }); }
+    catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
 
-// ============================================================
 // EPISODES
-// ============================================================
 app.get('/api/episodes/:tvId/:season', async (req, res) => {
     try {
         const season = await tmdbFetch(`/tv/${req.params.tvId}/season/${req.params.season}`);
         const episodes = season.episodes || [];
-        res.json({
-            success: true,
-            data: { ...season, episodes },
-            episodes,
-        });
+        res.json({ success: true, data: { ...season, episodes }, episodes });
     } catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
-
 app.get('/api/tv/:id/seasons', async (req, res) => {
-    try {
-        const data = await tmdbFetch(`/tv/${req.params.id}`);
-        res.json({ success: true, data: { seasons: data.seasons || [] } });
-    } catch (err) { res.status(500).json({ success: false, error: err.message }); }
+    try { const data = await tmdbFetch(`/tv/${req.params.id}`); res.json({ success: true, data: { seasons: data.seasons || [] } }); }
+    catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
-
 app.get('/api/tv/:id/season/:season', async (req, res) => {
-    try {
-        const data = await tmdbFetch(`/tv/${req.params.id}/season/${req.params.season}`);
-        res.json({ success: true, data });
-    } catch (err) { res.status(500).json({ success: false, error: err.message }); }
+    try { const data = await tmdbFetch(`/tv/${req.params.id}/season/${req.params.season}`); res.json({ success: true, data }); }
+    catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
 
-// ============================================================
 // SIMILAR & RECOMMENDATIONS
-// ============================================================
 app.get('/api/similar/:type/:id', async (req, res) => {
-    try {
-        const data = await tmdbFetch(`/${req.params.type}/${req.params.id}/similar`, { page: req.query.page || 1 });
-        res.json({ success: true, data });
-    } catch (err) { res.status(500).json({ success: false, error: err.message }); }
+    try { const data = await tmdbFetch(`/${req.params.type}/${req.params.id}/similar`, { page: req.query.page || 1 }); res.json({ success: true, data }); }
+    catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
-
 app.get('/api/recommendations/enhanced/:type/:id', async (req, res) => {
     try {
         const { type, id } = req.params;
@@ -598,58 +517,35 @@ app.get('/api/recommendations/enhanced/:type/:id', async (req, res) => {
     } catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
 
-// ============================================================
 // PROVIDERS
-// ============================================================
 app.get('/api/providers/:type/:id', async (req, res) => {
-    try {
-        const data = await tmdbFetch(`/${req.params.type}/${req.params.id}/watch/providers`);
-        res.json({ success: true, data });
-    } catch (err) { res.status(500).json({ success: false, error: err.message }); }
+    try { const data = await tmdbFetch(`/${req.params.type}/${req.params.id}/watch/providers`); res.json({ success: true, data }); }
+    catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
 
-// ============================================================
 // PERSON
-// ============================================================
 app.get('/api/person/:id', async (req, res) => {
-    try {
-        const data = await tmdbFetch(`/person/${req.params.id}`, {
-            append_to_response: 'movie_credits,tv_credits,external_ids',
-        });
-        res.json({ success: true, data });
-    } catch (err) { res.status(500).json({ success: false, error: err.message }); }
+    try { const data = await tmdbFetch(`/person/${req.params.id}`, { append_to_response: 'movie_credits,tv_credits,external_ids' }); res.json({ success: true, data }); }
+    catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
 
-// ============================================================
 // DISCOVER
-// ============================================================
 app.get('/api/discover/:type', async (req, res) => {
-    try {
-        const data = await tmdbFetch(`/discover/${req.params.type}`, req.query);
-        res.json({ success: true, data });
-    } catch (err) { res.status(500).json({ success: false, error: err.message }); }
+    try { const data = await tmdbFetch(`/discover/${req.params.type}`, req.query); res.json({ success: true, data }); }
+    catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
 
-// ============================================================
-// POPULAR & TOP RATED (legacy)
-// ============================================================
+// POPULAR & TOP RATED
 app.get('/api/popular/:type', async (req, res) => {
-    try {
-        const data = await tmdbFetch(`/${req.params.type}/popular`, { page: req.query.page||1 });
-        res.json({ success: true, data });
-    } catch (err) { res.status(500).json({ success: false, error: err.message }); }
+    try { const data = await tmdbFetch(`/${req.params.type}/popular`, { page: req.query.page||1 }); res.json({ success: true, data }); }
+    catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
-
 app.get('/api/top-rated/:type', async (req, res) => {
-    try {
-        const data = await tmdbFetch(`/${req.params.type}/top_rated`, { page: req.query.page||1 });
-        res.json({ success: true, data });
-    } catch (err) { res.status(500).json({ success: false, error: err.message }); }
+    try { const data = await tmdbFetch(`/${req.params.type}/top_rated`, { page: req.query.page||1 }); res.json({ success: true, data }); }
+    catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
 
-// ============================================================
 // YOUTUBE
-// ============================================================
 app.get('/api/trailer/:type/:id', async (req, res) => {
     try {
         const { type, id } = req.params;
@@ -659,7 +555,6 @@ app.get('/api/trailer/:type/:id', async (req, res) => {
         res.json({ success: true, data: result });
     } catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
-
 app.get('/api/youtube/search', async (req, res) => {
     try {
         if (!req.query.q) return res.status(400).json({ success: false, error: 'Query required' });
@@ -670,31 +565,22 @@ app.get('/api/youtube/search', async (req, res) => {
         res.json({ success: true, data: response.data });
     } catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
-
 app.get('/api/youtube/video/:id', async (req, res) => {
     try {
         const { id } = req.params;
         if (!/^[a-zA-Z0-9_-]{11}$/.test(id)) return res.status(400).json({ success: false, error: 'Invalid YouTube video ID' });
         if (!YOUTUBE_API_KEY) return res.status(503).json({ success: false, error: 'YouTube API key not configured' });
-        const r = await axios.get('https://www.googleapis.com/youtube/v3/videos', {
-            params: { key: YOUTUBE_API_KEY, id, part: 'snippet,statistics' },
-            timeout: 10000,
-        });
+        const r = await axios.get('https://www.googleapis.com/youtube/v3/videos', { params: { key: YOUTUBE_API_KEY, id, part: 'snippet,statistics' }, timeout: 10000 });
         const v = r.data?.items?.[0];
         if (!v) return res.status(404).json({ success: false, error: 'Video not found' });
         res.json({ success: true, data: {
-            videoId: id,
-            title: v.snippet?.title,
-            channelTitle: v.snippet?.channelTitle,
-            viewCount: v.statistics?.viewCount,
-            likeCount: v.statistics?.likeCount,
+            videoId: id, title: v.snippet?.title, channelTitle: v.snippet?.channelTitle,
+            viewCount: v.statistics?.viewCount, likeCount: v.statistics?.likeCount,
         }});
     } catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
 
-// ============================================================
 // CLIPS
-// ============================================================
 const CLIP_TYPES      = ['Clip', 'Bloopers', 'Featurette', 'Teaser'];
 const CLIP_TYPE_SCORE = { Clip: 100, Bloopers: 60, Featurette: 40, Teaser: 30 };
 const CLIP_EXCLUDED   = ['reaction', 'review', 'recap', 'interview', '#shorts', '| shorts', 'behind the scenes', 'bts', 'explained', 'breakdown', 'top 10'];
@@ -708,7 +594,6 @@ async function mapLimit(arr, limit, fn) {
     }));
     return out;
 }
-
 const clipCache = new Map(), clipInflight = new Map();
 async function clipCached(key, fn, ttl = 10 * 60 * 1000) {
     const h = clipCache.get(key);
@@ -722,7 +607,6 @@ async function clipCached(key, fn, ttl = 10 * 60 * 1000) {
     clipInflight.set(key, p);
     return p;
 }
-
 const embedOkCache = new Map();
 async function embeddableInfo(videoId) {
     const h = embedOkCache.get(videoId);
@@ -732,7 +616,6 @@ async function embeddableInfo(videoId) {
     embedOkCache.set(videoId, info);
     return info;
 }
-
 const durCache = new Map();
 function isoToSeconds(iso) {
     const m = /^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/.exec(iso || '');
@@ -744,16 +627,13 @@ async function loadDurations(ids) {
     for (let i = 0; i < need.length; i += 50) {
         const chunk = need.slice(i, i + 50);
         try {
-            const r = await axios.get('https://www.googleapis.com/youtube/v3/videos', {
-                params: { key: YOUTUBE_API_KEY, id: chunk.join(','), part: 'contentDetails' }, timeout: 10000,
-            });
+            const r = await axios.get('https://www.googleapis.com/youtube/v3/videos', { params: { key: YOUTUBE_API_KEY, id: chunk.join(','), part: 'contentDetails' }, timeout: 10000 });
             const found = new Set();
             (r.data?.items || []).forEach(it => { found.add(it.id); durCache.set(it.id, isoToSeconds(it.contentDetails?.duration)); });
             chunk.forEach(id => { if (!found.has(id)) durCache.set(id, -1); });
         } catch (err) { console.error('YouTube duration error:', err.message); }
     }
 }
-
 async function titleClipCandidates(type, id) {
     const d = await tmdbFetch(`/${type}/${id}/videos`, { include_video_language: 'en,null' });
     return (d.results || [])
@@ -841,7 +721,6 @@ app.get('/api/clips/section/:key', async (req, res) => {
         res.json({ success: true, data });
     } catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
-
 app.get('/api/clips/featured', async (req, res) => {
     try {
         const data = await clipCached('featured', async () => {
@@ -853,7 +732,6 @@ app.get('/api/clips/featured', async (req, res) => {
         res.json({ success: true, data });
     } catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
-
 app.get('/api/clips/discover', async (req, res) => {
     try {
         const ids = String(req.query.genres || '').split(',').map(x => parseInt(x)).filter(Boolean).slice(0, 3);
@@ -868,7 +746,6 @@ app.get('/api/clips/discover', async (req, res) => {
         res.json({ success: true, data });
     } catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
-
 app.get('/api/clips/title/:type/:id', async (req, res) => {
     try {
         const { type, id } = req.params;
@@ -881,7 +758,6 @@ app.get('/api/clips/title/:type/:id', async (req, res) => {
         res.json({ success: true, data });
     } catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
-
 app.get('/api/clips/similar/:type/:id', async (req, res) => {
     try {
         const { type, id } = req.params;
@@ -905,7 +781,6 @@ app.get('/api/clips/similar/:type/:id', async (req, res) => {
         res.json({ success: true, data });
     } catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
-
 app.get('/api/clips/search', async (req, res) => {
     try {
         const q = String(req.query.q || '').trim().slice(0, 80);
@@ -919,7 +794,6 @@ app.get('/api/clips/search', async (req, res) => {
         res.json({ success: true, data });
     } catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
-
 app.get('/api/clips/validate/:videoId', async (req, res) => {
     try {
         const { videoId } = req.params;
@@ -930,8 +804,7 @@ app.get('/api/clips/validate/:videoId', async (req, res) => {
 });
 
 // ============================================================
-// EMBED SOURCES   — SINGLE SOURCE: vidsrc.me ONLY
-// TV routes now REQUIRE season + episode (fixes "TV won't play")
+// EMBED — SINGLE SOURCE: vidsrc.me ONLY
 // ============================================================
 const VIDSRC_ME = {
     name: 'vidsrc.me',
@@ -945,7 +818,6 @@ function embedPayload(list) {
     return { embedUrl: sources[0]?.url || null, sources, allSources: sources };
 }
 
-// Movies
 app.get('/api/embed/movie/:tmdbId', (req, res) => {
     const { tmdbId } = req.params;
     res.json({ success: true, data: embedPayload([
@@ -953,7 +825,6 @@ app.get('/api/embed/movie/:tmdbId', (req, res) => {
     ]) });
 });
 
-// TV — season & episode are REQUIRED path params
 app.get('/api/embed/tv/:tmdbId/:season/:episode', (req, res) => {
     const { tmdbId, season, episode } = req.params;
     if (!season || !episode) {
@@ -964,7 +835,6 @@ app.get('/api/embed/tv/:tmdbId/:season/:episode', (req, res) => {
     ]) });
 });
 
-// Generic — season/episode come from query, but we now REQUIRE them for TV
 app.get('/api/embed/sources/:type/:tmdbId', (req, res) => {
     const { type, tmdbId } = req.params;
     const season  = req.query.season  ?? req.query.s;
@@ -987,9 +857,7 @@ app.get('/api/embed/sources/:type/:tmdbId', (req, res) => {
     ]) });
 });
 
-// ============================================================
 // DOWNLOAD
-// ============================================================
 async function searchYIFY(tmdbId, quality = '720p') {
     try {
         const details = await tmdbFetch(`/movie/${tmdbId}`);
@@ -1014,7 +882,6 @@ async function searchYIFY(tmdbId, quality = '720p') {
         return { title: match.title, year: match.year, quality: torrent.quality, magnet: `magnet:?xt=urn:btih:${torrent.hash}&dn=${encodeURIComponent(match.title)}${tr}`, size: torrent.size, seeds: torrent.seeds };
     } catch (err) { console.error('YIFY error:', err.message); return null; }
 }
-
 async function searchEZTV(tmdbId, season, episode) {
     try {
         const details = await tmdbFetch(`/tv/${tmdbId}`, { append_to_response: 'external_ids' });
@@ -1033,7 +900,6 @@ async function searchEZTV(tmdbId, season, episode) {
         return { title: torrent.title, magnet: torrent.magnet_url, size: torrent.size_bytes, seeds: torrent.seeds };
     } catch (err) { console.error('EZTV error:', err.message); return null; }
 }
-
 function streamTorrent(magnetUrl, filename, res, req) {
     return new Promise((resolve, reject) => {
         const client = getWtClient();
@@ -1056,7 +922,6 @@ function streamTorrent(magnetUrl, filename, res, req) {
         client.on('error', err => { clearTimeout(timeout); reject(err); });
     });
 }
-
 app.get('/api/download/status', (req, res) => {
     res.json({ success: true, data: {
         ytdlCore: !!ytdl, ytDlp: !!YT_DLP_PATH, webTorrent: !!WebTorrent,
@@ -1064,7 +929,6 @@ app.get('/api/download/status', (req, res) => {
         features: { trailerDownload: !!YT_DLP_PATH||!!ytdl, movieDownload: !!WebTorrent, tvDownload: !!WebTorrent },
     }});
 });
-
 app.get('/api/download/trailer/:videoId', async (req, res) => {
     const { videoId } = req.params;
     const { title = 'trailer' } = req.query;
@@ -1108,7 +972,6 @@ app.get('/api/download/trailer/:videoId', async (req, res) => {
     }
     res.status(503).json({ success: false, error: 'No download engine available' });
 });
-
 app.get('/api/download/:type/:tmdbId', async (req, res) => {
     const { type, tmdbId } = req.params;
     if (type === 'trailer') return res.status(404).json({ success: false, error: 'Use /api/download/trailer/:videoId' });
@@ -1129,12 +992,9 @@ app.get('/api/download/:type/:tmdbId', async (req, res) => {
         if (!res.headersSent) res.status(500).json({ success: false, error: err.message });
     }
 });
-
 app.delete('/api/download/cancel/:id', (req, res) => res.json({ success: true, message: 'Use browser stop button to cancel.' }));
 
-// ============================================================
 // ACCOUNTS + CLOUD SYNC
-// ============================================================
 const DATA_DIR   = process.env.DATA_DIR || path.join(__dirname, 'data');
 const STORE_FILE = path.join(DATA_DIR, 'store.json');
 let store = { secret: null, users: {}, sync: {} };
@@ -1143,20 +1003,15 @@ try {
     if (fs.existsSync(STORE_FILE)) store = { ...store, ...JSON.parse(fs.readFileSync(STORE_FILE, 'utf8')) };
 } catch (e) { console.error('Store load error:', e.message); }
 if (!store.secret) store.secret = crypto.randomBytes(32).toString('hex');
-
 let _saveTimer = null;
 function persistStore() {
     clearTimeout(_saveTimer);
     _saveTimer = setTimeout(() => {
-        try {
-            const tmp = STORE_FILE + '.tmp';
-            fs.writeFileSync(tmp, JSON.stringify(store));
-            fs.renameSync(tmp, STORE_FILE);
-        } catch (e) { console.error('Store save error:', e.message); }
+        try { const tmp = STORE_FILE + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(store)); fs.renameSync(tmp, STORE_FILE); }
+        catch (e) { console.error('Store save error:', e.message); }
     }, 400);
 }
 persistStore();
-
 const b64u = v => Buffer.from(v).toString('base64url');
 function signToken(uid) {
     const body = b64u(JSON.stringify({ uid, exp: Date.now() + 30 * 864e5 }));
@@ -1201,25 +1056,19 @@ app.post('/api/auth/signup', (req, res) => {
     persistStore();
     res.json({ success: true, data: { token: signToken(id), email } });
 });
-
 app.post('/api/auth/login', (req, res) => {
     const email = cleanEmail(req.body?.email), password = String(req.body?.password || '');
     const user = findUserByEmail(email);
     if (!user || !checkPw(password, user)) return res.status(401).json({ success: false, error: 'Incorrect email or password.' });
     res.json({ success: true, data: { token: signToken(user.id), email: user.email } });
 });
-
 app.get('/api/auth/me', requireAuth, (req, res) => {
     res.json({ success: true, data: { email: store.users[req.uid].email } });
 });
-
 app.delete('/api/auth/account', requireAuth, (req, res) => {
-    delete store.users[req.uid];
-    delete store.sync[req.uid];
-    persistStore();
+    delete store.users[req.uid]; delete store.sync[req.uid]; persistStore();
     res.json({ success: true });
 });
-
 const capArr = (a, n) => Array.isArray(a) ? a.slice(0, n) : [];
 app.get('/api/sync', requireAuth, (req, res) => {
     const rec = store.sync[req.uid] || { data: { wishlist: [], history: [], continue: [] }, updatedAt: 0 };
@@ -1235,7 +1084,6 @@ app.put('/api/sync', requireAuth, (req, res) => {
     res.json({ success: true, data: { updatedAt } });
 });
 
-// ── Client-side error log ──
 let _clientErrCount = 0;
 app.post('/api/client-error', rateLimit({ windowMs: 60 * 1000, max: 20 }), (req, res) => {
     const b = req.body || {};
@@ -1245,24 +1093,15 @@ app.post('/api/client-error', rateLimit({ windowMs: 60 * 1000, max: 20 }), (req,
     res.json({ success: true });
 });
 
-// ── Reels feed ──
 try { require('./reels-feed')({ app, tmdbFetch, buildClips, clipCached, mixedTitles, CLIP_SECTIONS, POP }); } catch (e) { console.warn('⚠️  Reels feed NOT loaded:', e.message); }
-
-// ── Related titles ──
 try { require('./related-titles')({ app, tmdbFetch, clipCached }); } catch (e) { console.warn('⚠️  related-titles NOT loaded:', e.message); }
 
-// ============================================================
-// FALLBACKS
-// ============================================================
 app.use('/api', (req, res) => res.status(404).json({ success: false, error: 'Not found' }));
 app.use((req, res, next) => {
     if (req.method === 'GET' && req.accepts('html') && !/\.(js|css|map|png|jpe?g|gif|svg|ico|webp|avif|json|txt|xml|woff2?|ttf|otf|mp4|webm|mp3)$/i.test(req.path)) return sendIndex(req, res);
     next();
 });
 
-// ============================================================
-// START
-// ============================================================
 if (Sentry && process.env.SENTRY_DSN && Sentry.setupExpressErrorHandler) { try { Sentry.setupExpressErrorHandler(app); } catch (_) {} }
 app.use((err, req, res, next) => {
     console.error('Unhandled error:', err.message);
