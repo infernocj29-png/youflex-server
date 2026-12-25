@@ -1,19 +1,9 @@
 // ============================================================
-// YOUFLEX BACKEND v3.6 — Complete Edition
-// Changes vs v3.2:
-//  • FIX  /api/episodes/:tvId/:season now returns { data:{ episodes, ... } }
-//  • FIX  /api/embed/* now return { embedUrl, allSources:[{label,name,url}] }
-//  • NEW  /api/logo/:type/:id          – stylised title-logo artwork (TMDB)
-//  • NEW  /api/youtube/video/:id       – views / likes / channel for trailers
-//  • FIX  trailer route also returns `name`
-//  • SEC  API keys are read ONLY from environment variables
-//  • SEC  server.js / package.json / .env / bin are no longer publicly served
-//  v3.6: Clips API (/api/clips/*), logo prefetch on /api/trending (+ images on /details) → faster title branding
-//  v3.5: TMDB cache, rate limits, optional gzip/helmet/Sentry, accounts + cloud sync, client error log
-//  v3.4:
-//  • Serves index.html + assets itself AND works for the Netlify site (CORS incl. previews)
-//  • Trailers: season-aware, verified playable (oEmbed), correct-title YouTube fallback, cached
-//  EMBED: SINGLE SOURCE — vidsrc.me ONLY. TV requires season + episode.
+// YOUFLEX BACKEND v3.7 — Complete Edition
+// Changes vs v3.6:
+//  • NEW  /api/studios            – list of watch providers (Netflix, HBO Max, Disney+, etc.)
+//  • NEW  /api/studio/:providerId – discover movies/tv from a specific studio/provider
+//  • EMBED: SINGLE SOURCE — vidsrc.me ONLY. TV requires season + episode.
 // ============================================================
 'use strict';
 
@@ -340,7 +330,7 @@ function getWtClient() {
 function safeFilename(str) { return (str||'video').replace(/[^\w\s\-().]/g,'').replace(/\s+/g,'_').slice(0,80); }
 
 // HEALTH
-app.get('/api/health', (req, res) => res.json({ success: true, service: 'YOUFLEX API', version: '3.6', timestamp: new Date().toISOString() }));
+app.get('/api/health', (req, res) => res.json({ success: true, service: 'YOUFLEX API', version: '3.7', timestamp: new Date().toISOString() }));
 
 // GENRES
 app.get('/api/genres/all', async (req, res) => {
@@ -430,6 +420,51 @@ app.get('/api/genre/:genreId', async (req, res) => {
         const { type = 'movie', page = 1, sort = 'popularity.desc' } = req.query;
         const data = await tmdbFetch(`/discover/${type}`, { page, with_genres: req.params.genreId, sort_by: sort });
         res.json({ success: true, data });
+    } catch (err) { res.status(500).json({ success: false, error: err.message }); }
+});
+
+// ============================================================
+// STUDIOS / PROVIDERS — Browse by studio (Netflix, HBO, Disney+ …)
+// ============================================================
+const WANTED_PROVIDERS = [8, 1899, 337, 9, 15, 350, 531, 386, 283, 191, 1796];
+// 8 Netflix · 1899 HBO Max · 337 Disney+ · 9 Prime Video · 15 Hulu
+// 350 Apple TV+ · 531 Paramount+ · 386 Peacock · 283 Crunchyroll
+// 191 Kanopy · 1796 Netflix (ads)
+
+app.get('/api/studios', async (req, res) => {
+    try {
+        const { region = 'US', type = 'movie' } = req.query;
+        const d = await tmdbFetch('/watch/providers/' + type, { watch_region: region });
+        const list = (d.results || [])
+            .filter(p => WANTED_PROVIDERS.includes(p.provider_id))
+            .map(p => ({
+                id: p.provider_id,
+                name: p.provider_name,
+                logo: p.logo_path ? `https://image.tmdb.org/t/p/w92${p.logo_path}` : null,
+                display_priority: p.display_priority || 999,
+            }))
+            .sort((a, b) => WANTED_PROVIDERS.indexOf(a.id) - WANTED_PROVIDERS.indexOf(b.id));
+        res.json({ success: true, data: list });
+    } catch (err) { res.status(500).json({ success: false, error: err.message }); }
+});
+
+app.get('/api/studio/:providerId', async (req, res) => {
+    try {
+        const { providerId } = req.params;
+        const { type = 'movie', page = 1, region = 'US', sort = 'popularity.desc' } = req.query;
+        if (!['movie', 'tv'].includes(type)) {
+            return res.status(400).json({ success: false, error: 'type must be movie or tv' });
+        }
+        const data = await tmdbFetch(`/discover/${type}`, {
+            page,
+            with_watch_providers: providerId,
+            watch_region: region,
+            sort_by: sort,
+            'vote_count.gte': 50,
+        });
+        // attach a normalized media_type so the frontend cards know what to play
+        const results = (data.results || []).map(x => ({ ...x, media_type: type }));
+        res.json({ success: true, data: { ...data, results } });
     } catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
 
@@ -1118,6 +1153,7 @@ app.listen(PORT, () => {
     console.log(`🔧 yt-dlp:      ${YT_DLP_PATH ? '✅' : '❌'}`);
     console.log(`🗜️  gzip: ${compression ? '✅' : '—'}  🛡️ helmet: ${helmet ? '✅' : '—'}  💾 data dir: ${DATA_DIR}`);
     console.log(`🎬 Embed source: ${VIDSRC_ME.name} (single source)`);
+    console.log(`🎭 Studios: ${WANTED_PROVIDERS.length} providers configured`);
     console.log('');
-    console.log(`🚀 YOUFLEX Backend v3.6 running on port ${PORT}`);
+    console.log(`🚀 YOUFLEX Backend v3.7 running on port ${PORT}`);
 });
