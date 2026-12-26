@@ -412,6 +412,7 @@ app.get('/api/content/animation', async (req, res) => {
     try { const data = await tmdbFetch('/discover/movie', { page: req.query.page || 1, with_genres: 16, sort_by: 'popularity.desc' }); res.json({ success: true, data }); }
     catch (err) { res.status(500).json({ success: false, error: err.message }); }
 });
+try { require('./content-routes')({ app, tmdbFetch }); } catch (e) { console.warn('⚠️  content-routes NOT loaded:', e.message); }
 
 // GENRE BROWSE
 app.get('/api/genre/:genreId', async (req, res) => {
